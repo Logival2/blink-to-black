@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Blink → Black</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #fff; overflow: hidden; }
+  body.closed { background: #000; }
+  #hud {
+    position: fixed; top: 8px; left: 8px; font: 13px/1.4 ui-monospace, monospace;
+    color: #f0f; mix-blend-mode: difference; white-space: pre; pointer-events: none;
+  }
+  #hud.hidden { display: none; }
+  #hud.err { color: #d00; mix-blend-mode: normal; }
+  video { position: fixed; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="hud">chargement du script…</div>
+<video id="v" playsinline muted autoplay></video>
+
+<script type="module">
+const hud = document.getElementById("hud");
+const say = (t) => { hud.textContent = t; };
+const fail = (t, e) => { if (hud.className === "err") return; hud.className = "err"; hud.textContent = "ERREUR – " + t + "\n" + (e?.name ? e.name + ": " : "") + (e?.message || e || ""); console.error(t, e); };
+addEventListener("error", e => fail("script", e.error || e.message));
+addEventListener("unhandledrejection", e => fail("promesse", e.reason));
+
+// --- Réglages -------------------------------------------------------------
+const CLOSE_T = 0.45;   // score au-dessus duquel les yeux sont "fermés"
+const OPEN_T  = 0.30;   // hystérésis : repasse "ouvert" en dessous
+const VER = "0.10.14";
+// --------------------------------------------------------------------------
+
+if (!window.isSecureContext) {
+  fail("la page doit être ouverte via http://localhost (pas en file://), sinon la caméra est interdite");
+  throw 0;
+}
+
+const body = document.body;
+const video = document.getElementById("v");
+
+// 1) Caméra + modèle chargés EN PARALLÈLE
+say("demande d'accès caméra + téléchargement du modèle…");
+
+const camP = (async () => {
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 120 }, facingMode: "user" },
+    });
+  } catch (e) {
+    // contraintes refusées → on retente avec le strict minimum
+    if (e.name === "OverconstrainedError" || e.name === "NotReadableError")
+      stream = await navigator.mediaDevices.getUserMedia({ video: true });
+    else throw e;
+  }
+  video.srcObject = stream;
+  await video.play();
+  if (!video.videoWidth) await new Promise(r => video.addEventListener("loadeddata", r, { once: true }));
+  return stream;
+})().catch(e => { fail("caméra (autorise-la dans la barre d'adresse)", e); throw e; });
+
+const modelP = (async () => {
+  const { FaceLandmarker, FilesetResolver } =
+    await import(`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VER}/vision_bundle.mjs`);
+  const fileset = await FilesetResolver.forVisionTasks(
+    `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VER}/wasm`);
+  const opts = (delegate) => ({
+    baseOptions: {
+      modelAssetPath:
+        "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+      delegate,
+    },
+    runningMode: "VIDEO",
+    numFaces: 1,
+    outputFaceBlendshapes: true,
+  });
+  try { return { lm: await FaceLandmarker.createFromOptions(fileset, opts("GPU")), dev: "GPU" }; }
+  catch (e) { console.warn("GPU indispo, repli CPU", e);
+              return { lm: await FaceLandmarker.createFromOptions(fileset, opts("CPU")), dev: "CPU" }; }
+})().catch(e => { fail("chargement MediaPipe", e); throw e; });
+
+const [stream, { lm: landmarker, dev }] = await Promise.all([camP, modelP]);
+const s = stream.getVideoTracks()[0].getSettings();
+
+// 2) Préchauffage sur la vraie vidéo (compile les shaders GPU, ~300 ms la 1re fois)
+say("préchauffage du modèle…");
+let lastTs = 0;
+const nextTs = () => (lastTs = Math.max(lastTs + 1, performance.now()));
+for (let i = 0; i < 3; i++) landmarker.detectForVideo(video, nextTs());
+
+// 3) Boucle
+let iL = -1, iR = -1, closed = false;
+let frames = 0, fpsT0 = performance.now(), fps = 0;
+
+function step() {
+  const t0 = performance.now();
+  const r = landmarker.detectForVideo(video, nextTs());
+  const infMs = performance.now() - t0;
+
+  const bs = r.faceBlendshapes?.[0];
+  let blink = -1;
+  if (bs) {
+    const c = bs.categories;
+    if (iL < 0) {
+      iL = c.findIndex(x => x.categoryName === "eyeBlinkLeft");
+      iR = c.findIndex(x => x.categoryName === "eyeBlinkRight");
+    }
+    blink = Math.min(c[iL].score, c[iR].score);   // les DEUX yeux
+    const next = closed ? blink > OPEN_T : blink > CLOSE_T;
+    if (next !== closed) { closed = next; body.className = closed ? "closed" : ""; }
+  }
+
+  frames++;
+  if (t0 - fpsT0 >= 1000) { fps = frames; frames = 0; fpsT0 = t0; }
+  if (!hud.classList.contains("hidden") && hud.className !== "err") {
+    say(`cam ${s.width}x${s.height} @ ${Math.round(s.frameRate || 0)} fps (réel ${fps}) | ${dev}\n` +
+        `inférence ${infMs.toFixed(1)} ms\n` +
+        (bs ? `blink ${blink.toFixed(2)}  ${closed ? "FERMÉ" : "ouvert"}` : "aucun visage détecté") +
+        `\n[d] cacher HUD  [f] plein écran`);
+  }
+}
+
+// requestVideoFrameCallback = appelé dès qu'une nouvelle image caméra arrive.
+// Repli sur requestAnimationFrame si le navigateur ne l'a pas.
+if ("requestVideoFrameCallback" in HTMLVideoElement.prototype) {
+  const loop = () => { try { step(); } catch (e) { fail("inférence", e); return; } video.requestVideoFrameCallback(loop); };
+  video.requestVideoFrameCallback(loop);
+} else {
+  let lastT = -1;
+  const loop = () => {
+    if (video.currentTime !== lastT) { lastT = video.currentTime; try { step(); } catch (e) { fail("inférence", e); return; } }
+    requestAnimationFrame(loop);
+  };
+  requestAnimationFrame(loop);
+}
+
+addEventListener("keydown", e => {
+  if (e.key === "d") hud.classList.toggle("hidden");
+  if (e.key === "f") document.fullscreenElement ? document.exitFullscreen()
+                                                : document.documentElement.requestFullscreen();
+});
+</script>
+</body>
+</html>
